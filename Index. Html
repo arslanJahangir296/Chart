@@ -1,0 +1,179 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AI Chart Planner</title>
+<style>
+body{margin:0;padding:8px;background:#0b0e14;color:#e6e6e6;font:14px system-ui}
+.bar{display:flex;gap:6px;margin:6px 0;flex-wrap:wrap;align-items:center}
+input,textarea,button{background:#161b26;color:#e6e6e6;border:1px solid #2a3142;border-radius:6px;padding:8px;font:inherit}
+button.on{background:#2962ff}
+#chart{width:100%;height:360px}
+#card{background:#121723;border-radius:8px;padding:10px;line-height:1.5}
+.LONG{color:#26a69a;font-size:18px}.SHORT{color:#ef5350;font-size:18px}
+pre{white-space:pre-wrap;color:#9aa4b8}
+a{color:#6ea8fe}
+</style></head><body>
+<div class="bar"><input id="sym" value="BTCUSDT" size="12"><button id="go">Analyze</button><a id="tv" target="_blank">Open in TradingView</a></div>
+<div class="bar" id="tfs"></div>
+<div id="chart"></div>
+<div id="card">press Analyze</div>
+<div class="bar"><button id="bt">Backtest</button><button id="scan">Scan list</button><label><input type="checkbox" id="auto"> auto 5 min</label></div>
+<textarea id="wl" rows="2" style="width:100%"></textarea>
+<pre id="log"></pre>
+<script src="https://unpkg.com/lightweight-charts@4.1.3/dist/lightweight-charts.standalone.production.js"></script>
+<script>
+const SECS={"1m":60,"3m":180,"5m":300,"15m":900,"30m":1800,"1h":3600,"2h":7200,"4h":14400,"1d":86400};
+const HTF={"1m":"15m","3m":"15m","5m":"1h","15m":"1h","30m":"4h","1h":"4h","2h":"1d","4h":"1d"};
+const MIN_TP=1,MAX_TP=10,MIN_SL=0.6,MIN_RR=1.2,SW=5;
+let MIN_SCORE=6;
+async function klines(sym,tf,n=1000){
+const r=await fetch("https://fapi.binance.com/fapi/v1/klines?symbol="+sym.toUpperCase()+"&interval="+tf+"&limit="+n);
+if(!r.ok)throw new Error("Binance error "+r.status);
+return(await r.json()).map(k=>({t:Math.floor(k[0]/1000),o:+k[1],h:+k[2],l:+k[3],c:+k[4]}));}
+function resample(cs,s){const o=[];for(const c of cs){const b=Math.floor(c.t/s),x=o[o.length-1];
+if(x&&x.b===b){x.h=Math.max(x.h,c.h);x.l=Math.min(x.l,c.l);x.c=c.c}else o.push({b,t:b*s,o:c.o,h:c.h,l:c.l,c:c.c})}return o}
+function atr(cs,n=14){cs=cs.slice(-(n+1));if(cs.length<2)return cs[cs.length-1].h-cs[cs.length-1].l;let s=0;
+for(let i=1;i<cs.length;i++)s+=Math.max(cs[i].h-cs[i].l,Math.abs(cs[i].h-cs[i-1].c),Math.abs(cs[i].l-cs[i-1].c));return s/(cs.length-1)}
+function pivots(cs,L=SW){const hs=[],ls=[];for(let j=L;j<cs.length-L;j++){let mh=-1e99,ml=1e99;
+for(let k=j-L;k<=j+L;k++){mh=Math.max(mh,cs[k].h);ml=Math.min(ml,cs[k].l)}
+if(cs[j].h===mh)hs.push(j);if(cs[j].l===ml)ls.push(j)}return[hs,ls]}
+function structure(cs,L=SW){
+const[hs,ls]=pivots(cs,L),hset=new Set(hs),lset=new Set(ls);
+let lH=null,lL=null,lHi=0,lLi=0,hBr=true,lBr=true,trend=0,shT=null,shB=null,dmT=null,dmB=null;
+const ev=[],zones=[];
+for(let i=0;i<cs.length;i++){const j=i-L;
+if(hset.has(j)){const c=cs[j];lH=c.h;lHi=j;hBr=false;shT=c.h;shB=Math.min(c.o,c.c)}
+if(lset.has(j)){const c=cs[j];lL=c.l;lLi=j;lBr=false;dmB=c.l;dmT=Math.max(c.o,c.c)}
+const cl=cs[i].c;
+if(lH!==null&&!hBr&&cl>lH){ev.push([i,trend===-1?"CHoCH":"BOS",1,lH]);trend=1;hBr=true;
+if(dmT!==null&&!zones.some(z=>z.k==="demand"&&z.bot===dmB))zones.push({k:"demand",top:dmT,bot:dmB,born:i,left:lLi,flip:false})}
+if(lL!==null&&!lBr&&cl<lL){ev.push([i,trend===1?"CHoCH":"BOS",-1,lL]);trend=-1;lBr=true;
+if(shT!==null&&!zones.some(z=>z.k==="supply"&&z.top===shT))zones.push({k:"supply",top:shT,bot:shB,born:i,left:lHi,flip:false})}}
+return{ev,zones,trend,lH,lL,hBr,lBr,hs,ls}}
+function liveZones(cs,zones,life=400){const n=cs.length,out=[],q=zones.map(z=>({...z}));
+while(q.length){const z=q.shift();let t=0,lt=null,dead=false;
+for(let i=z.born+1;i<n;i++){const c=cs[i];
+if(z.k==="demand"){if(c.c<z.bot){dead=true;if(!z.flip)q.push({k:"supply",top:z.top,bot:z.bot,born:i,left:z.left,flip:true});break}
+if(c.l<=z.top&&i-z.born>=2){t++;lt=i}}
+else{if(c.c>z.top){dead=true;if(!z.flip)q.push({k:"demand",top:z.top,bot:z.bot,born:i,left:z.left,flip:true});break}
+if(c.h>=z.bot&&i-z.born>=2){t++;lt=i}}}
+if(!dead&&n-1-z.born<=life){z.touches=t;z.lt=lt;out.push(z)}}
+return out}
+function pattern(cs,i){const c=cs[i],p=cs[i-1],body=Math.abs(c.c-c.o),rng=Math.max(c.h-c.l,1e-12),
+up=c.h-Math.max(c.o,c.c),lo=Math.min(c.o,c.c)-c.l,pb=Math.abs(p.c-p.o);const tags=[];let bias=0;
+if(body<=0.1*rng)tags.push("doji");
+if(lo>=0.6*rng&&up<=0.25*rng){tags.push("hammer");bias++}
+if(up>=0.6*rng&&lo<=0.25*rng){tags.push("shooting star");bias--}
+if(c.c>c.o&&p.c<p.o&&c.c>=p.o&&c.o<=p.c&&body>pb){tags.push("bullish engulfing");bias++}
+if(c.c<c.o&&p.c>p.o&&c.c<=p.o&&c.o>=p.c&&body>pb){tags.push("bearish engulfing");bias--}
+if(!tags.length)tags.push(c.c>c.o?"bullish candle":"bearish candle");
+return[tags,bias]}
+function tline(cs,idx,kind){if(idx.length<2)return null;const a=idx[idx.length-2],b=idx[idx.length-1],
+k=kind==="L"?"l":"h",pa=cs[a][k],pb=cs[b][k];
+if((kind==="L"&&pb<=pa)||(kind==="H"&&pb>=pa))return null;const s=(pb-pa)/(b-a);return x=>pa+s*(x-a)}
+function prevLevels(d,t){const K={D:x=>Math.floor(x.t/86400),W:x=>Math.floor((Math.floor(x.t/86400)+3)/7),
+M:x=>{const g=new Date(x.t*1000);return g.getUTCFullYear()*12+g.getUTCMonth()}};const res={};
+for(const nm in K){const key=K[nm],cur=key({t}),grp={};let best=-1e99;
+for(const x of d){const k=key(x);if(k<cur){if(!grp[k])grp[k]=[x.h,x.l];else{grp[k][0]=Math.max(grp[k][0],x.h);grp[k][1]=Math.min(grp[k][1],x.l)}if(k>best)best=k}}
+if(best>-1e99)res[nm]=grp[best]}return res}
+function target(side,e,zs,S,lv,cs){const lo=e*(1+MIN_TP/100),hi=e*(1-MIN_TP/100);
+if(side===1){const c=zs.filter(z=>z.k==="supply"&&z.bot>lo).map(z=>z.bot);
+S.hs.slice(-10).forEach(i=>{if(cs[i].h>lo)c.push(cs[i].h)});Object.values(lv).forEach(v=>{if(v[0]>lo)c.push(v[0])});
+return Math.min(...c,e*(1+MAX_TP/100))}
+const c=zs.filter(z=>z.k==="demand"&&z.top<hi).map(z=>z.top);
+S.ls.slice(-10).forEach(i=>{if(cs[i].l<hi)c.push(cs[i].l)});Object.values(lv).forEach(v=>{if(v[1]<hi)c.push(v[1])});
+return Math.max(...c,e*(1-MAX_TP/100))}
+function analyze(cs,tf,daily){
+const n=cs.length,c=cs[n-1],a=atr(cs),S=structure(cs),zs=liveZones(cs,S.zones);
+const htf=HTF[tf]?resample(cs,SECS[HTF[tf]]).slice(0,-1):[],hb=htf.length>30?structure(htf).trend:0;
+const[tags,pb]=pattern(cs,n-1),lv=daily?prevLevels(daily,c.t+SECS[tf]):{};
+const big=Math.abs(c.c-c.o)>=0.3*a,bull=c.c>c.o,bear=c.c<c.o;
+const L={s:0,w:[],trig:false,slb:c.l},Sh={s:0,w:[],trig:false,slb:c.h};
+const add=(X,p,t,trig)=>{X.s+=p;X.w.push(t);if(trig)X.trig=true};
+for(const z of zs){const prior=z.touches-(z.lt===n-1?1:0),nm=z.flip?"flipped ":"",ft=prior===0?" (first touch)":"";
+if(z.k==="demand"&&c.l<=z.top&&c.l>z.bot-a&&c.c>z.top&&bull&&big){add(L,3+(prior===0?1:0),nm+"demand zone retest"+ft,1);L.slb=z.bot}
+if(z.k==="supply"&&c.h>=z.bot&&c.h<z.top+a&&c.c<z.bot&&bear&&big){add(Sh,3+(prior===0?1:0),nm+"supply zone retest"+ft,1);Sh.slb=z.top}}
+if(S.lL!==null&&!S.lBr&&c.l<S.lL&&c.c>S.lL&&bull&&big)add(L,2,"sell-side liquidity swept, reclaimed",1);
+if(S.lH!==null&&!S.hBr&&c.h>S.lH&&c.c<S.lH&&bear&&big)add(Sh,2,"buy-side liquidity swept, rejected",1);
+for(const[i,kind,d]of S.ev.slice(-1))if(n-1-i<=15)add(d===1?L:Sh,2,kind+(d===1?" bull ":" bear ")+(n-1-i)+" candles ago");
+if(hb)add(hb===1?L:Sh,2,HTF[tf]+" trend "+(hb===1?"bullish":"bearish"));
+if(pb>0&&bull)add(L,2,tags.join(", "));
+if(pb<0&&bear)add(Sh,2,tags.join(", "));
+const sup=tline(cs,S.ls,"L"),res=tline(cs,S.hs,"H");
+if(sup){const v=sup(n-1),pv=sup(n-2);
+if(c.l<=v+0.3*a&&c.c>v&&bull&&big)add(L,2,"rising trendline retest",1);
+if(cs[n-2].c>=pv&&c.c<v-0.1*a&&bear)add(Sh,2,"support trendline broken",1)}
+if(res){const v=res(n-1),pv=res(n-2);
+if(c.h>=v-0.3*a&&c.c<v&&bear&&big)add(Sh,2,"falling trendline retest",1);
+if(cs[n-2].c<=pv&&c.c>v+0.1*a&&bull)add(L,2,"resistance trendline broken",1)}
+for(const nm in lv){const[h,l]=lv[nm];
+if(cs[n-2].c<=h&&h<c.c)add(L,1,"previous "+nm+" high broken");
+if(c.h>h&&h>c.c)add(Sh,1,"previous "+nm+" high swept");
+if(cs[n-2].c>=l&&l>c.c)add(Sh,1,"previous "+nm+" low broken");
+if(c.l<l&&l<c.c)add(L,1,"previous "+nm+" low swept")}
+const r={tf,price:c.c,ct:c.t,side:null,score:[L.s,Sh.s],pattern:tags,trend:S.trend,htf:hb,
+zones:zs.slice(-4).map(z=>[z.k,z.bot,z.top,z.flip]),note:"no trade"};
+const d=L.s>Sh.s?1:-1,X=d===1?L:Sh;
+if(X.s<MIN_SCORE||!X.trig){r.note="best score "+X.s+"/"+MIN_SCORE+(X.trig?"":", no trigger yet");return r}
+const e=c.c,sl=d===1?Math.min(X.slb-a*0.15,e*(1-MIN_SL/100)):Math.max(X.slb+a*0.15,e*(1+MIN_SL/100));
+const tp=target(d,e,zs,S,lv,cs),risk=Math.abs(e-sl),rew=Math.abs(tp-e);
+if(rew<MIN_RR*risk){r.note="reward too small (1:"+(rew/risk).toFixed(1)+")";return r}
+Object.assign(r,{side:d===1?"LONG":"SHORT",entry:e,sl,tp1:e+(tp-e)*0.4,tp2:e+(tp-e)*0.7,tp3:tp,rr:rew/risk,why:X.w,note:"trade",pct:rew/e*100});
+return r}
+function simulate(cs,i,r,mb=48){const d=r.side==="LONG"?1:-1,e=r.entry,t=[r.tp1,r.tp2,r.tp3],risk=Math.abs(e-r.sl),cost=0.1/(risk/e*100);
+let st=r.sl,hit=0,got=0;
+for(let k=i+1;k<Math.min(i+1+mb,cs.length);k++){const c=cs[k],hi=d===1?c.h:-c.l,lo=d===1?c.l:-c.h;
+if(lo<=d*st)return got+(d*st-d*e)/risk*(3-hit)/3-cost;
+while(hit<3&&hi>=d*t[hit]){got+=Math.abs(t[hit]-e)/risk/3;hit++;if(hit===1)st=e}
+if(hit===3)return got-cost}
+return got+d*(cs[Math.min(i+mb,cs.length-1)].c-e)/risk*(3-hit)/3-cost}
+async function backtest(sym,tf,prog){
+const cs=(await klines(sym,tf,1500)).slice(0,-1),daily=await klines(sym,"1d",1000);let i=300;const R=[];
+while(i<cs.length-2){const r=analyze(cs.slice(Math.max(0,i-700),i+1),tf,daily);
+if(r.side){R.push(simulate(cs,i,r));i+=6}else i++;
+if(i%40===0){if(prog)prog(Math.round(i/cs.length*100));await new Promise(q=>setTimeout(q))}}
+if(!R.length)return"no trades found";
+const w=R.filter(x=>x>0),l=R.filter(x=>x<=0).map(x=>-x),sum=R.reduce((a,b)=>a+b,0),sw=w.reduce((a,b)=>a+b,0),sl=l.reduce((a,b)=>a+b,0);
+let eq=0,pk=0,dd=0;for(const x of R){eq+=x;pk=Math.max(pk,eq);dd=Math.max(dd,pk-eq)}
+return sym+" "+tf+": "+R.length+" trades, win rate "+Math.round(w.length/R.length*100)+"%, avg "+(sum/R.length).toFixed(2)+"R, total "+sum.toFixed(1)+"R, profit factor "+(sl?(sw/sl).toFixed(2):"99")+", max drawdown "+dd.toFixed(1)+"R (fees included)"}
+const $=id=>document.getElementById(id),f=x=>String(parseFloat((+x).toPrecision(6))),TFS=["5m","15m","30m","1h","4h"];
+const TVI={"5m":"5","15m":"15","30m":"30","1h":"60","4h":"240"};
+let tf="30m",chart,series,lines=[];const seen=new Set(),wl=$("wl");
+wl.value=localStorage.wl||"BTCUSDT,ETHUSDT";wl.onchange=()=>localStorage.wl=wl.value;
+const log=t=>{$("log").textContent=t+"\n"+$("log").textContent};
+TFS.forEach(t=>{const b=document.createElement("button");b.textContent=t;b.id="tf"+t;b.onclick=()=>{tf=t;mark();run()};$("tfs").appendChild(b)});
+function mark(){TFS.forEach(t=>$("tf"+t).className=t===tf?"on":"")}
+function mk(){if(chart||!window.LightweightCharts)return;
+chart=LightweightCharts.createChart($("chart"),{height:360,layout:{background:{color:"#0b0e14"},textColor:"#bbb"},grid:{vertLines:{color:"#1a1f2b"},horzLines:{color:"#1a1f2b"}},timeScale:{timeVisible:true}});
+series=chart.addCandlestickSeries({upColor:"#26a69a",downColor:"#ef5350",borderVisible:false,wickUpColor:"#26a69a",wickDownColor:"#ef5350"});
+new ResizeObserver(()=>chart.applyOptions({width:$("chart").clientWidth})).observe($("chart"))}
+function draw(cs,r){mk();if(!series)return;
+series.setData(cs.slice(-300).map(c=>({time:c.t,open:c.o,high:c.h,low:c.l,close:c.c})));
+lines.forEach(l=>series.removePriceLine(l));lines=[];
+const pl=(p,c,t,s)=>lines.push(series.createPriceLine({price:p,color:c,lineWidth:1,lineStyle:s||0,axisLabelVisible:true,title:t}));
+r.zones.forEach(z=>{const c=z[0]==="demand"?"#26a69a":"#ef5350",nm=(z[3]?"flipped ":"")+z[0];pl(z[2],c,nm+" top",2);pl(z[1],c,nm+" bot",2)});
+if(r.side){pl(r.entry,"#ffffff","Entry");pl(r.sl,"#ef5350","SL");pl(r.tp1,"#66bb6a","TP1");pl(r.tp2,"#66bb6a","TP2");pl(r.tp3,"#00e676","TP3")}
+chart.timeScale().fitContent()}
+function wait(r){let d=null,s=null;
+for(const z of r.zones){if(z[0]==="demand"&&z[2]<=r.price&&(!d||z[2]>d[2]))d=z;if(z[0]==="supply"&&z[1]>=r.price&&(!s||z[1]<s[1]))s=z}
+return(d?"BUY watch: demand "+f(d[1])+"-"+f(d[2])+", wait for a green candle closing above "+f(d[2])+"<br>":"")+
+(s?"SELL watch: supply "+f(s[1])+"-"+f(s[2])+", wait for a red candle closing below "+f(s[1])+"<br>":"")}
+function card(r,sym){let h="<b>"+sym+" "+r.tf+"</b> price "+f(r.price)+"<br>";
+if(r.side)h+='<div class="'+r.side+'"><b>'+r.side+"</b> score "+Math.max(...r.score)+"</div>Entry "+f(r.entry)+"<br>SL "+f(r.sl)+"<br>TP1 "+f(r.tp1)+" &nbsp; TP2 "+f(r.tp2)+"<br>TP3 "+f(r.tp3)+" ("+r.pct.toFixed(1)+"%) &nbsp; R:R 1:"+r.rr.toFixed(1)+"<br>Why: "+r.why.join("; ")+"<br>";
+else h+="<b>NO TRADE</b> - "+r.note+"<br>"+wait(r);
+h+="Candle: "+r.pattern.join(", ")+" | higher TF: "+(r.htf>0?"up":r.htf<0?"down":"flat");$("card").innerHTML=h}
+async function run(){const sym=$("sym").value.trim().toUpperCase();
+$("tv").href="https://www.tradingview.com/chart/?symbol=BINANCE:"+sym+".P&interval="+TVI[tf];
+try{$("card").textContent="loading...";const cs=(await klines(sym,tf,1000)).slice(0,-1),d=await klines(sym,"1d",500),r=analyze(cs,tf,d);card(r,sym);draw(cs,r)}
+catch(e){$("card").textContent="Error: "+e.message}}
+async function scan(manual){const syms=wl.value.split(",").map(s=>s.trim().toUpperCase()).filter(Boolean);
+for(const s of syms){let d;try{d=await klines(s,"1d",500)}catch(e){log(s+" "+e.message);continue}
+for(const t of["30m","1h","4h"]){try{const cs=(await klines(s,t,1000)).slice(0,-1),r=analyze(cs,t,d);
+if(r.side){const k=s+t+r.ct;if(manual||!seen.has(k)){seen.add(k);log(s+" "+t+" "+r.side+" entry "+f(r.entry)+" SL "+f(r.sl)+" TP3 "+f(r.tp3)+" ("+r.why[0]+")");if(navigator.vibrate)navigator.vibrate(300)}}}
+catch(e){log(s+" "+t+" "+e.message)}}}
+log("scan done")}
+$("go").onclick=run;$("scan").onclick=()=>scan(true);
+$("bt").onclick=async()=>{const sym=$("sym").value.trim().toUpperCase();log("backtest "+sym+" "+tf+" running...");
+try{log(await backtest(sym,tf,p=>{$("bt").textContent=p+"%"}))}catch(e){log("error: "+e.message)}$("bt").textContent="Backtest"};
+setInterval(()=>{if($("auto").checked)scan(false)},300000);
+mark();run();
+</script></body></html>
